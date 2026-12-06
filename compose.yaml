@@ -1,0 +1,31 @@
+services:
+  turn:
+    image: coturn/coturn:4.6.3
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        printf 'user=relaylab:%s\n' "$$RELAYLAB_PASSWORD" >/tmp/relaylab.conf
+        exec turnserver -c /tmp/relaylab.conf --listening-ip=172.30.77.2 --relay-ip=172.30.77.2 --listening-port=3478 --realm=relaylab --lt-cred-mech --fingerprint --min-port=49160 --max-port=49179 --user-quota=2 --total-quota=2 --no-tcp --no-tls --no-dtls --no-tcp-relay --no-cli --no-multicast-peers --log-file=stdout --simple-log
+    environment:
+      RELAYLAB_PASSWORD: ${RELAYLAB_PASSWORD:?Set RELAYLAB_PASSWORD}
+    networks:
+      lab:
+        ipv4_address: 172.30.77.2
+  cli:
+    image: python:3.13.5-slim
+    user: "${LAB_UID:-1000}:${LAB_GID:-1000}"
+    working_dir: /lab
+    entrypoint: ["python", "/lab/relaylab.py"]
+    environment:
+      RELAYLAB_PASSWORD: ${RELAYLAB_PASSWORD:?Set RELAYLAB_PASSWORD}
+    volumes:
+      - ${RELAYLAB_APP:-./relaylab.py}:/lab/relaylab.py:ro,Z
+      - ./reports:/reports:Z
+    networks: [lab]
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.77.0/28
