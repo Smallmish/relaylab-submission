@@ -69,4 +69,5 @@ jobs:
           name: relaylab-dist
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v1.0 relaylab-v1.0.zip relaylab-v1.0.zip.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --title "RelayLab v1.0" --notes "Verified CI run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Commit: $GITHUB_SHA"
+        run: |
+          gh release create v1.0 relaylab-v1.0.zip relaylab-v1.0.zip.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --title "RelayLab v1.0" --notes "Verified CI run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Commit: $GITHUB_SHA"
