@@ -1,0 +1,72 @@
+name: RelayLab
+on:
+  push:
+    branches: ['**']
+    tags: ['v1.0']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run the P1, P2, and P3 experiments
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.5'
+      - run: make test
+      - name: Validate compose and run real relay tests
+        env:
+          FULL: ${{ inputs.full }}
+        run: |
+          if [ "$FULL" = true ]; then make experiment; else make smoke; fi
+      - name: Record stand metadata
+        if: always()
+        run: |
+          mkdir -p reports
+          { uname -srmo; lscpu; docker compose version; docker image inspect coturn/coturn:4.6.3 --format '{{json .RepoDigests}}'; git rev-parse HEAD; } > reports/stand.txt
+      - run: |
+          make package
+          (cd dist && sha256sum -c relaylab-v1.0.zip.sha256)
+          temp=$(mktemp -d)
+          unzip -q dist/relaylab-v1.0.zip -d "$temp"
+          python "$temp/relaylab.pyz" --help
+          python "$temp/relaylab.pyz" --dry-run
+          cp experiment.sh "$temp/"
+          (cd "$temp" && RELAYLAB_APP=./relaylab.pyz bash experiment.sh)
+          cp "$temp/reports/smoke.json" reports/package-smoke.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: relaylab-reports
+          path: reports/
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaylab-dist
+          path: |
+            dist/relaylab-v1.0.zip
+            dist/relaylab-v1.0.zip.sha256
+          retention-days: 30
+  publish:
+    if: github.ref == 'refs/tags/v1.0'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: relaylab-dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v1.0 relaylab-v1.0.zip relaylab-v1.0.zip.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --title "RelayLab v1.0" --notes "Verified CI run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Commit: $GITHUB_SHA"

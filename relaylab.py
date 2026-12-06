@@ -17,7 +17,7 @@ HEADER = struct.Struct("!HHI12s")
 TLV = struct.Struct("!HH")
 U32 = struct.Struct("!I")
 KNOWN = {1, 6, 8, 9, 10, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 32}
-PROFILES = {"smoke": (1, 5)}
+PROFILES = {"smoke": (2, 3), "stable": (1, 50), "churn": (10, 5), "stop": (10, 5)}
 
 
 class ProtocolError(ValueError):
@@ -398,8 +398,8 @@ def execute(args, password):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", action="version", version="RelayLab 0.2.0")
-    parser.add_argument("--profile", choices=PROFILES, default="smoke")
+    parser.add_argument("--version", action="version", version="RelayLab 1.0.0")
+    parser.add_argument("--profile", choices=PROFILES, default="churn")
     parser.add_argument("--rate", type=int, choices=range(5, 21), default=5, metavar="5..20")
     parser.add_argument("--size", type=int, default=256, metavar="64..512")
     parser.add_argument("--report", type=Path, default=Path("relaylab.json"))
