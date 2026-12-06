@@ -1,6 +1,6 @@
-# RelayLab v0.1
+# RelayLab v0.2
 
-Binding и две аутентифицированные allocations. Для запуска нужны Docker Compose v2 и OpenSSL.
+Одна пара TURN-клиентов и пять проверенных echo. Для запуска нужны Docker Compose v2 и OpenSSL.
 
 ```bash
 export RELAYLAB_PASSWORD="$(openssl rand -hex 24)"

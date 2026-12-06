@@ -3,7 +3,10 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
+from pathlib import Path
+import signal
 import socket
 import struct
 import time
@@ -14,6 +17,7 @@ HEADER = struct.Struct("!HHI12s")
 TLV = struct.Struct("!HH")
 U32 = struct.Struct("!I")
 KNOWN = {1, 6, 8, 9, 10, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 32}
+PROFILES = {"smoke": (1, 5)}
 
 
 class ProtocolError(ValueError):
@@ -263,38 +267,159 @@ def read_lifetime(attrs):
     return U32.unpack(value)[0]
 
 
+def echo(a, b, payload, seen, report):
+    sent = a.send(payload)
+    report["echo_sent"] += 1
+    deadline = sent + 1.5
+    status = "timeout"
+    try:
+        forward = b.receive(deadline)
+        while forward[:20] in seen:
+            report["echo_duplicate"] += 1
+            forward = b.receive(deadline)
+        if forward[:20] != payload[:20]:
+            status = "mismatch"
+        else:
+            b.send(forward)
+            reply = a.receive(deadline)
+            while reply[:20] in seen:
+                report["echo_duplicate"] += 1
+                reply = a.receive(deadline)
+            status = "verified" if hmac.compare_digest(payload, reply) else "mismatch"
+            if status == "verified":
+                report["latency_ms"].append((time.monotonic() - sent) * 1000)
+    except TimeoutError:
+        pass
+    except Stopped:
+        report["echo_cancelled"] += 1
+        raise
+    finally:
+        seen.add(payload[:20])
+    report[f"echo_{status}"] += 1
+
+
+def execute(args, password):
+    run = Run(args.rate)
+    previous = signal.signal(signal.SIGINT, run.stop)
+    report = dict.fromkeys(("echo_sent", "echo_verified", "echo_timeout", "echo_mismatch",
+                            "echo_duplicate", "echo_cancelled"), 0)
+    report.update(profile=args.profile, cycles=[], latency_ms=[], payload_bytes=args.size)
+    used_ports = set()
+    run_id = os.urandom(12)
+    try:
+        cycles, packets = PROFILES[args.profile]
+        for number in range(1, cycles + 1):
+            cycle = {"cycle": number, "clients": [], "status": "failed"}
+            report["cycles"].append(cycle)
+            clients = []
+            initial_verified = report["echo_verified"]
+            try:
+                for _ in range(2):
+                    while True:
+                        client = Client(run, password)
+                        port = client.sock.getsockname()[1]
+                        if port not in used_ports:
+                            break
+                        client.sock.close()
+                    used_ports.add(port)
+                    clients.append(client)
+                    client.allocate()
+                a, b = clients
+                if a.relay == b.relay:
+                    raise ProtocolError("allocations returned identical relay addresses")
+                a.permission(b.relay)
+                b.permission(a.relay)
+                seen = set()
+                for sequence in range(1, packets + 1):
+                    payload = run_id + struct.pack("!II", number, sequence) + os.urandom(args.size - 20)
+                    echo(a, b, payload, seen, report)
+                    if sequence == max(1, packets // 2):
+                        for client in clients:
+                            if client.refresh(120) <= 0:
+                                raise ProtocolError("Refresh returned zero lifetime")
+                            client.refreshed = client.lifetime
+                    if args.profile == "stop" and sequence == 1:
+                        run.stop()
+                        raise Stopped("controlled stop")
+                if report["echo_verified"] - initial_verified == packets:
+                    cycle["status"] = "success"
+            except Stopped as error:
+                cycle.update(status="cancelled", error=str(error))
+            except (OSError, ProtocolError) as error:
+                cycle["error"] = str(error)
+            finally:
+                run.cleanup_deadline = min(run.started + 110, time.monotonic() + 10)
+                for client in clients:
+                    entry = dict(port=client.sock.getsockname()[1], relay=client.relay,
+                                 last_lifetime=client.lifetime,
+                                 refreshed_lifetime=getattr(client, "refreshed", None),
+                                 cleanup="unconfirmed" if client.possible else "not_allocated")
+                    try:
+                        if client.possible and client.delete():
+                            entry["cleanup"] = "confirmed"
+                    except (OSError, ProtocolError, Stopped) as error:
+                        entry["cleanup_error"] = str(error)
+                    finally:
+                        client.sock.close()
+                    cycle["clients"].append(entry)
+                run.cleanup_deadline = None
+                if any(c["cleanup"] == "unconfirmed" for c in cycle["clients"]):
+                    cycle["status"] = "failed"
+            if cycle["status"] != "success":
+                break
+            if number < cycles:
+                # coturn briefly retains quota after acknowledging Refresh(0).
+                ready = time.monotonic() + 1.3
+                while time.monotonic() < ready and not run.stopped:
+                    time.sleep(0.05)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    duration = time.monotonic() - run.started
+    window = run.last_send - run.first_send + run.interval if run.datagrams else 0
+    latency = sorted(report["latency_ms"])
+    entries = [client for cycle in report["cycles"] for client in cycle["clients"]]
+    report.update(
+        client_sent_datagrams=run.datagrams, send_window_s=window, observation_s=duration,
+        datagrams_per_s=run.datagrams / window if window else 0, invalid_stun=run.invalid,
+        allocated_total=sum(client["relay"] is not None for client in entries),
+        deleted_confirmed=sum(client["cleanup"] == "confirmed" for client in entries),
+        cleanup_unconfirmed=sum(client["cleanup"] == "unconfirmed" for client in entries),
+        active_peak=max((sum(c["relay"] is not None for c in cycle["clients"])
+                         for cycle in report["cycles"]), default=0),
+        bytes_sent=report["echo_sent"] * args.size,
+        bytes_verified=report["echo_verified"] * args.size,
+        goodput_bytes_per_s=report["echo_verified"] * args.size / duration,
+        latency_n=len(latency),
+        latency_p50_ms=latency[math.ceil(0.50 * len(latency)) - 1] if latency else None,
+        latency_p95_ms=latency[math.ceil(0.95 * len(latency)) - 1] if latency else None,
+    )
+    return report
+
+
 def main():
-    parser = argparse.ArgumentParser(description="RelayLab v0.1: Binding and Allocate")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version="RelayLab 0.2.0")
+    parser.add_argument("--profile", choices=PROFILES, default="smoke")
+    parser.add_argument("--rate", type=int, choices=range(5, 21), default=5, metavar="5..20")
+    parser.add_argument("--size", type=int, default=256, metavar="64..512")
+    parser.add_argument("--report", type=Path, default=Path("relaylab.json"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if not 64 <= args.size <= 512:
+        parser.error("--size must be in 64..512")
     if args.dry_run:
-        print(json.dumps({"server": SERVER, "datagrams_per_s": 5, "clients": 2}))
+        print(json.dumps(dict(server=SERVER, profile=args.profile, rate=args.rate, size=args.size)))
         return 0
-    password = os.environ.get("RELAYLAB_PASSWORD")
-    if not password:
+    if not os.environ.get("RELAYLAB_PASSWORD"):
         parser.error("RELAYLAB_PASSWORD is required")
-    run = Run(5)
-    clients = []
-    try:
-        for _ in range(2):
-            client = Client(run, password.encode())
-            clients.append(client)
-            client.allocate()
-        if clients[0].relay == clients[1].relay:
-            raise ProtocolError("allocations returned identical relay addresses")
-        print(json.dumps([{"udp_port": c.sock.getsockname()[1], "relay": c.relay}
-                          for c in clients]))
-    finally:
-        run.cleanup_deadline = time.monotonic() + 10
-        for client in clients:
-            try:
-                if client.possible and not client.delete():
-                    print("cleanup_unconfirmed")
-            except (OSError, ProtocolError, Stopped):
-                print("cleanup_unconfirmed")
-            finally:
-                client.sock.close()
-    return 0
+    report = execute(args, os.environ["RELAYLAB_PASSWORD"].encode())
+    args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Echo {report['echo_verified']}/{report['echo_sent']}, "
+          f"cleanup unconfirmed {report['cleanup_unconfirmed']}, report {args.report}")
+    if args.profile == "stop":
+        controlled = report["cycles"][-1].get("error") == "controlled stop"
+        return 0 if controlled and not report["cleanup_unconfirmed"] else 1
+    return 0 if all(c["status"] == "success" for c in report["cycles"]) else 1
 
 
 if __name__ == "__main__":
